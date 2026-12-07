@@ -38,6 +38,17 @@ type Context struct {
 	TargetSecurityEmail string // Target repository's security contact email
 	SourceSupportEmail  string // Source repository's support/contact email
 	TargetSupportEmail  string // Target repository's support/contact email
+
+	// SourceModulePath is the module path declared by the source repository's root
+	// go.mod (e.g., "github.com/org/template-repo"). Empty when the source has no
+	// readable go.mod or the repository name transform is off for the file.
+	SourceModulePath string
+
+	// TargetModulePath is the module path declared by the target repository's root
+	// go.mod on the target branch (e.g., "github.com/org/service-a/v2"), which can
+	// differ from github.com/<org>/<repo>. Empty when the target has no readable
+	// go.mod or the repository name transform is off for the file.
+	TargetModulePath string
 }
 
 // Chain defines the interface for composing multiple transformers

@@ -46,6 +46,7 @@ type DirectoryProcessor struct {
 	moduleUpdates        []ModuleUpdateInfo // Tracks module updates for go.mod
 	moduleUpdatesMu      sync.Mutex         // Protects moduleUpdates access
 	targetTree           *targetTree        // Shared per-target tree; used only for the target it serves
+	modulePaths          *goModulePaths     // Shared per-target Go module paths; used only for the target it serves
 }
 
 // ModuleSyncResult contains the result of module-aware sync preparation
@@ -92,6 +93,10 @@ type DirectoryProcessorOptions struct {
 	// targetTree is the calling target sync's tree snapshot, shared so every
 	// directory mapping of one target is compared against a single tree request.
 	targetTree *targetTree
+
+	// modulePaths is the calling target sync's Go module path resolver, shared so
+	// every directory mapping of one target reads the target go.mod at most once.
+	modulePaths *goModulePaths
 }
 
 // NewDirectoryProcessor creates a new directory processor
@@ -130,6 +135,7 @@ func NewDirectoryProcessor(logger *logrus.Entry, workerCount int, opts *Director
 
 	if opts != nil {
 		dp.targetTree = opts.targetTree
+		dp.modulePaths = opts.modulePaths
 	}
 
 	return dp
@@ -178,6 +184,7 @@ func (rs *RepositorySync) processDirectories(ctx context.Context) ([]FileChange,
 			TempDir:          rs.tempDir,
 			ClearModuleCache: clearCache,
 			targetTree:       rs.targetTree,
+			modulePaths:      rs.modulePaths,
 		}
 	}
 
@@ -318,6 +325,9 @@ func (dp *DirectoryProcessor) ProcessDirectoryMapping(ctx context.Context, sourc
 	batchProcessor := NewBatchProcessor(engine, target, sourceState, logger, dp.workerCount)
 	if dp.targetTree.serves(target) {
 		batchProcessor.targetTree = dp.targetTree
+	}
+	if dp.modulePaths.serves(target) {
+		batchProcessor.modulePaths = dp.modulePaths
 	}
 
 	// Use progress wrapper for batch processing
@@ -737,6 +747,7 @@ func (rs *RepositorySync) ProcessDirectoriesWithOptions(ctx context.Context, opt
 			TempDir:          rs.tempDir,
 			ClearModuleCache: clearCache,
 			targetTree:       rs.targetTree,
+			modulePaths:      rs.modulePaths,
 		}
 	}
 

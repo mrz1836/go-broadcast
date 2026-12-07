@@ -64,6 +64,10 @@ type RepositorySync struct {
 	// request instead of a Contents API request per file. It is created per sync
 	// by Execute; when nil, every file is fetched individually.
 	targetTree *targetTree
+	// modulePaths resolves the source and target Go module paths for the
+	// go-module-path-replacer, at most once per sync. It is created per sync by
+	// Execute; when nil, module paths are not rewritten.
+	modulePaths *goModulePaths
 }
 
 // PerformanceMetrics tracks performance metrics for the entire sync operation
@@ -210,6 +214,7 @@ func (rs *RepositorySync) Execute(ctx context.Context) error {
 	// fetched on first use, settles every unchanged or missing file for both file
 	// and directory mappings.
 	rs.targetTree = newTargetTree(rs.engine.gh, rs.target.Repo, rs.target.Branch, rs.logger)
+	rs.modulePaths = newGoModulePaths(rs.engine.gh, rs.target.Repo, rs.target.Branch, filepath.Join(rs.tempDir, "source"), rs.logger)
 
 	processTimer := metrics.StartTimer(ctx, rs.logger, "file_processing").
 		AddField("file_count", len(rs.target.Files))
@@ -677,12 +682,26 @@ func (rs *RepositorySync) processFile(ctx context.Context, sourcePath string, fi
 		return nil, err
 	}
 
+	// Module paths are rewritten only where the repository name transform is on.
+	// A failure to read a go.mod fails the file rather than writing the repository
+	// name over a module path the target may already hold.
+	var sourceModulePath, targetModulePath string
+	if rs.target.Transform.RepoName {
+		var moduleErr error
+		sourceModulePath, targetModulePath, moduleErr = rs.modulePaths.resolve(ctx)
+		if moduleErr != nil {
+			return nil, fmt.Errorf("failed to resolve Go module paths: %w", moduleErr)
+		}
+	}
+
 	// Apply transformations
 	transformCtx := transform.Context{
-		SourceRepo: rs.sourceState.Repo,
-		TargetRepo: rs.target.Repo,
-		FilePath:   fileMapping.Dest,
-		Variables:  rs.target.Transform.Variables,
+		SourceRepo:       rs.sourceState.Repo,
+		TargetRepo:       rs.target.Repo,
+		FilePath:         fileMapping.Dest,
+		Variables:        rs.target.Transform.Variables,
+		SourceModulePath: sourceModulePath,
+		TargetModulePath: targetModulePath,
 	}
 
 	// Add email configuration if available
@@ -2024,6 +2043,7 @@ func (rs *RepositorySync) processDirectoriesWithMetrics(ctx context.Context) ([]
 			SourceRepoURL: sourceRepoURL,
 			TempDir:       rs.tempDir,
 			targetTree:    rs.targetTree,
+			modulePaths:   rs.modulePaths,
 		}
 	}
 

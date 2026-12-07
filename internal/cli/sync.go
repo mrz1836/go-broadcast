@@ -677,9 +677,12 @@ templateTransformerAdded:
 
 	// Add repository name transformer LAST if any target uses it
 	// This runs last to avoid corrupting email addresses during transformation
+	// The Go module path transformer runs just before it, so the source module path
+	// becomes the target's real module path rather than github.com/<Org>/<Repo>
 	for _, group := range groups {
 		for _, target := range group.Targets {
 			if target.Transform.RepoName {
+				transformChain.Add(transform.NewGoModuleTransformer())
 				transformChain.Add(transform.NewRepoTransformer())
 				goto repoTransformerAdded
 			}
@@ -773,9 +776,12 @@ templateTransformerAdded2:
 
 	// Add repository name transformer LAST if any target uses it
 	// This runs last to avoid corrupting email addresses during transformation
+	// The Go module path transformer runs just before it, so the source module path
+	// becomes the target's real module path rather than github.com/<Org>/<Repo>
 	for _, group := range groups {
 		for _, target := range group.Targets {
 			if target.Transform.RepoName {
+				transformChain.Add(transform.NewGoModuleTransformer())
 				transformChain.Add(transform.NewRepoTransformer())
 				goto repoTransformerAdded2
 			}
@@ -937,9 +943,12 @@ templateTransformerAdded3:
 
 	// Add repository name transformer LAST if any target uses it
 	// This runs last to avoid corrupting email addresses during transformation
+	// The Go module path transformer runs just before it, so the source module path
+	// becomes the target's real module path rather than github.com/<Org>/<Repo>
 	for _, group := range groups {
 		for _, target := range group.Targets {
 			if target.Transform.RepoName {
+				transformChain.Add(transform.NewGoModuleTransformer())
 				transformChain.Add(transform.NewRepoTransformer())
 				goto repoTransformerAdded3
 			}

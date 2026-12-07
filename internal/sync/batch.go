@@ -29,6 +29,10 @@ type BatchProcessor struct {
 	// targetTree, when set, settles unchanged and missing target files without a
 	// Contents API request. It must describe this processor's target.
 	targetTree *targetTree
+	// modulePaths, when set, supplies the source and target Go module paths for
+	// files whose repository name transform is on. It must describe this
+	// processor's target; when nil, module paths are not rewritten.
+	modulePaths *goModulePaths
 }
 
 // FileJob represents a file processing job
@@ -331,15 +335,34 @@ func (bp *BatchProcessor) processFileJobWithReporter(ctx context.Context, source
 			"variables":           job.Transform.Variables,
 		}).Debug("Starting content transformation")
 
+		// Module paths are rewritten only where the repository name transform is on.
+		// A failure to read a go.mod skips the file rather than writing the
+		// repository name over a module path the target may already hold.
+		var sourceModulePath, targetModulePath string
+		if job.Transform.RepoName {
+			var moduleErr error
+			sourceModulePath, targetModulePath, moduleErr = bp.modulePaths.resolve(ctx)
+			if moduleErr != nil {
+				logger.WithError(moduleErr).Error("Failed to resolve Go module paths")
+				return fileProcessResult{
+					Change: nil,
+					Error:  fmt.Errorf("failed to resolve Go module paths for %s: %w", job.DestPath, moduleErr),
+					Job:    job,
+				}
+			}
+		}
+
 		// Create appropriate transform context based on job type
 		var transformContext transform.Context
 		if job.IsFromDirectory && job.DirectoryMapping != nil {
 			// Use DirectoryTransformContext for directory-aware transformations
 			baseCtx := transform.Context{
-				SourceRepo: bp.sourceState.Repo,
-				TargetRepo: bp.target.Repo,
-				FilePath:   job.DestPath,
-				Variables:  job.Transform.Variables,
+				SourceRepo:       bp.sourceState.Repo,
+				TargetRepo:       bp.target.Repo,
+				FilePath:         job.DestPath,
+				Variables:        job.Transform.Variables,
+				SourceModulePath: sourceModulePath,
+				TargetModulePath: targetModulePath,
 				LogConfig: &logging.LogConfig{
 					Debug: logging.DebugFlags{
 						Transform: bp.logger.Level >= logrus.DebugLevel,
@@ -389,10 +412,12 @@ func (bp *BatchProcessor) processFileJobWithReporter(ctx context.Context, source
 		} else {
 			// Use regular Context for single file transformations
 			transformContext = transform.Context{
-				SourceRepo: bp.sourceState.Repo,
-				TargetRepo: bp.target.Repo,
-				FilePath:   job.DestPath,
-				Variables:  job.Transform.Variables,
+				SourceRepo:       bp.sourceState.Repo,
+				TargetRepo:       bp.target.Repo,
+				FilePath:         job.DestPath,
+				Variables:        job.Transform.Variables,
+				SourceModulePath: sourceModulePath,
+				TargetModulePath: targetModulePath,
 				LogConfig: &logging.LogConfig{
 					Debug: logging.DebugFlags{
 						Transform: bp.logger.Level >= logrus.DebugLevel,

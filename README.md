@@ -1132,6 +1132,8 @@ transform:
     SERVICE_NAME: "my-service"    # {{SERVICE_NAME}} → my-service
     ENVIRONMENT: "production"     # ${ENVIRONMENT} → production
 ```
+
+With `repo_name`, the source's Go module path (from its root `go.mod`) becomes the module path declared in the target's root `go.mod`, which may differ from `github.com/<org>/<repo>` in case, by a `/vN` suffix, or entirely; repository URLs still use the target's `org/repo`. If either side has no `go.mod`, or it declares no module, only the `org/repo` replacement applies. A target `go.mod` that cannot be fetched (for example, after a rate limit) fails the files that need it instead of falling back, so a temporary error never reverts a target's module path.
 </details>
 
 <details>

@@ -233,6 +233,8 @@ All fuzz tests validate against common attack vectors:
 - `FuzzTemplateVariableReplacement` - Template expansion security
 - `FuzzRegexReplacement` - Regular expression ReDoS protection
 - `FuzzTransformChain` - Multiple transform operations
+- `FuzzGoModuleTransformer` - Go module path replacement boundaries and no-op cases
+- `FuzzModulePath` - go.mod module directive parsing
 - `FuzzBinaryDetection` - Binary data detection edge cases
 
 ### Config Package Functions

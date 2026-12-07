@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 
 	"github.com/mrz1836/go-broadcast/internal/fuzz"
 )
@@ -549,6 +551,84 @@ func FuzzTransformChain(f *testing.F) {
 
 		// Validate result for security issues
 		validateChainResult(t, content, string(result), sourceRepo, targetRepo, variables, transformerTypes)
+	})
+}
+
+func FuzzGoModuleTransformer(f *testing.F) {
+	seeds := []struct {
+		content      string
+		sourceModule string
+		targetModule string
+	}{
+		{`"formatting.local": "github.com/mrz1836/go-broadcast",`, "github.com/mrz1836/go-broadcast", "github.com/bitcoinschema/go-bitcoin/v3"},
+		{"  module: github.com/mrz1836/go-broadcast\n", "github.com/mrz1836/go-broadcast", "myservice"},
+		{"prefix(github.com/mrz1836/go-broadcast)", "github.com/mrz1836/go-broadcast", "github.com/bsv-blockchain/broadcaster"},
+		{"https://github.com/mrz1836/go-broadcast github.com/mrz1836/go-broadcast-extra", "github.com/mrz1836/go-broadcast", "example.com/m"},
+		{"github.com/mrz1836/go-broadcast/internal/x", "github.com/mrz1836/go-broadcast", "example.com/m/v2"},
+		{"a.b/c,a.b/c a.b/c", "a.b/c", "a.b/c/v2"},
+		{"myservice uses the myservice module", "myservice", "example.com/acme/myservice"},
+		{"github.com/a/b", "github.com/a/b", "$1${1}$$"},
+		{"x.+*?()[]{}|^$\\", ".+*?()[]{}|^$\\", "y"},
+		{"github.com/a/b", "", "github.com/c/d"},
+		{"github.com/a/b", "github.com/a/b", ""},
+		{"github.com/a/b", "github.com/a/b", "github.com/a/b"},
+		{"\x00github.com/a/b\xff", "github.com/a/b", "c"},
+	}
+	for _, seed := range seeds {
+		f.Add(seed.content, seed.sourceModule, seed.targetModule)
+	}
+
+	f.Fuzz(func(t *testing.T, content, sourceModule, targetModule string) {
+		if len(content)+len(sourceModule)+len(targetModule) > 1000 {
+			t.Skip("input too large")
+		}
+
+		ctx := Context{
+			SourceRepo:       "org/repo",
+			TargetRepo:       "org/other",
+			FilePath:         "file.json",
+			SourceModulePath: sourceModule,
+			TargetModulePath: targetModule,
+		}
+
+		result, err := NewGoModuleTransformer().Transform([]byte(content), ctx)
+		require.NoError(t, err)
+
+		firstElement, _, _ := strings.Cut(sourceModule, "/")
+		noOp := sourceModule == "" || targetModule == "" || sourceModule == targetModule ||
+			!utf8.ValidString(sourceModule) || !strings.Contains(firstElement, ".") ||
+			!strings.Contains(content, sourceModule)
+		if noOp {
+			require.Equal(t, content, string(result), "content must be unchanged")
+		}
+	})
+}
+
+func FuzzModulePath(f *testing.F) {
+	seeds := []string{
+		"module github.com/mrz1836/go-broadcast\n\ngo 1.26.0\n",
+		"// comment\nmodule example.com/m // trailing\n",
+		"module \"example.com/quoted\"\n",
+		"module `example.com/raw`\n",
+		"\r\n\tmodule\texample.com/m\r\n",
+		"module (\n\texample.com/m\n)\n",
+		"module \"unterminated\n",
+		"modulex y\nmodule\n",
+		"go 1.22\n",
+		"",
+	}
+	for _, seed := range seeds {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, goMod string) {
+		if len(goMod) > 4096 {
+			t.Skip("input too large")
+		}
+
+		if path := ModulePath([]byte(goMod)); path != "" {
+			require.Contains(t, goMod, "module", "a module path can only come from a module directive")
+		}
 	})
 }
 
