@@ -1616,7 +1616,24 @@ UPDATE_VERSIONS=true magex updateToolVersions
 
 # Apply all updates including major version upgrades (e.g., v1.x.x to v2.x.x)
 UPDATE_VERSIONS=true ALLOW_MAJOR_UPGRADES=true magex updateToolVersions
+
+# Dry run against another repository's .github/ tree
+UPDATE_VERSIONS_REPO=../go-fortress magex updateToolVersions
 ```
+
+The updater reads the synced `.github/env/*.env` files (`90-*` and `99-*` overrides are never read or written) and checks only the pins those files actually set, so a repository that does not use a tool or image is left alone:
+
+| What is pinned                                                                 | Version source            | Kept in lockstep                                                                                            |
+|--------------------------------------------------------------------------------|---------------------------|-------------------------------------------------------------------------------------------------------------|
+| `go install` tools (e.g. `MAGE_X_OASDIFF_VERSION`, `MAGE_X_VACUUM_VERSION`)    | Go module proxy `@latest` | Go-version holds (`MaxGoMinor`) where a baseline must keep installing on an older Go                        |
+| Release binaries (e.g. `OSV_SCANNER_VERSION`, `MAGE_X_SQUAWK_VERSION`)         | GitHub Releases           | SHA-256 pins, from the release's checksum manifest (OSV-Scanner) or the Releases API asset digests (squawk) |
+| Container images (`MAGE_X_POSTGRES_IMAGE`, `REDIS_IMAGE`, busybox placeholder) | Docker Hub tags           | The tag's multi-arch image index digest                                                                     |
+
+A version bump is never written without its digests: if any pinned digest is missing for the new release, the bump is held and the reason is logged.
+
+**Container image tracks.** Images are pinned as `<image>:<tag>@sha256:<digest>`. The updater moves a pin to the newest tag on the same track: the same major version, the same number of version components, and the same variant suffix. `postgres:18.7` follows `18.x` releases (never the floating `18`, `18.x-alpine`, or a beta), and `redis:7.4.7-alpine` follows `7.x.y-alpine` (never `-alpine3.22` or a release candidate). A newer major is reported but only applied with `ALLOW_MAJOR_UPGRADES=true`. When the tag is unchanged but was re-pushed with a new digest (a rebuild of the same release, typically for base-image security fixes), the new digest is written; set `REFRESH_IMAGE_DIGESTS=false` to keep pinned digests until the tag changes. The busybox placeholder has no env var: it is found as a `busybox:<tag>@sha256:<digest>` literal in the workflows, and a placeholder written by digest only is reported as untracked until it carries a tag.
+
+**Copies move together.** When an image pin or a checksum digest changes, every copy of the old value across the repository's `.github/` tree (env files, workflows, composite actions, ci-tester fixtures, docs) is rewritten with it, and each changed file is logged. A dry run lists the files an update would change without writing anything; an update writes a `.backup` next to each changed file.
 
 </details>
 
