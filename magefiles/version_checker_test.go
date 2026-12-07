@@ -42,20 +42,55 @@ type MockVersionChecker struct {
 	checksums      map[string]map[string]string // "owner/repo@tag" -> (asset -> sha256)
 	checksumErrors map[string]error             // "owner/repo@tag" -> error
 	checksumCalls  []string                     // Track FetchReleaseChecksums calls ("owner/repo@tag")
+	// Releases API asset digests, kept apart from manifests so tests can assert the source.
+	assetDigests      map[string]map[string]string // "owner/repo@tag" -> (asset -> sha256)
+	assetDigestErrors map[string]error             // "owner/repo@tag" -> error
+	assetDigestCalls  []string                     // Track FetchReleaseAssetDigests calls ("owner/repo@tag")
 }
 
 // NewMockVersionChecker creates a new mock version checker.
 func NewMockVersionChecker() *MockVersionChecker {
 	return &MockVersionChecker{
-		versions:       make(map[string]string),
-		errors:         make(map[string]error),
-		calls:          make([]string, 0),
-		goRequirements: make(map[string]goRequirement),
-		goReqCalls:     make([]string, 0),
-		checksums:      make(map[string]map[string]string),
-		checksumErrors: make(map[string]error),
-		checksumCalls:  make([]string, 0),
+		versions:          make(map[string]string),
+		errors:            make(map[string]error),
+		calls:             make([]string, 0),
+		goRequirements:    make(map[string]goRequirement),
+		goReqCalls:        make([]string, 0),
+		checksums:         make(map[string]map[string]string),
+		checksumErrors:    make(map[string]error),
+		checksumCalls:     make([]string, 0),
+		assetDigests:      make(map[string]map[string]string),
+		assetDigestErrors: make(map[string]error),
+		assetDigestCalls:  make([]string, 0),
 	}
+}
+
+// FetchReleaseAssetDigests returns the mocked Releases API asset digests for "owner/repo@tag".
+// Unset keys with no configured error return errNotFound.
+func (m *MockVersionChecker) FetchReleaseAssetDigests(_ context.Context, repoOwner, repoName, tag string) (map[string]string, error) {
+	key := repoOwner + "/" + repoName + "@" + tag
+	m.assetDigestCalls = append(m.assetDigestCalls, key)
+	if err, ok := m.assetDigestErrors[key]; ok {
+		return nil, err
+	}
+	if digests, ok := m.assetDigests[key]; ok {
+		out := make(map[string]string, len(digests))
+		for k, v := range digests {
+			out[k] = v
+		}
+		return out, nil
+	}
+	return nil, errNotFound
+}
+
+// SetAssetDigests sets the mocked Releases API asset digests (asset -> sha256) for "owner/repo@tag".
+func (m *MockVersionChecker) SetAssetDigests(repoOwner, repoName, tag string, digests map[string]string) {
+	m.assetDigests[repoOwner+"/"+repoName+"@"+tag] = digests
+}
+
+// SetAssetDigestError sets an error to return when fetching asset digests for "owner/repo@tag".
+func (m *MockVersionChecker) SetAssetDigestError(repoOwner, repoName, tag string, err error) {
+	m.assetDigestErrors[repoOwner+"/"+repoName+"@"+tag] = err
 }
 
 // CheckLatestVersion returns the mocked version or error.
@@ -287,6 +322,9 @@ func TestGetToolDefinitions(t *testing.T) {
 		"act",
 		"actionlint",
 		"go-sarif",
+		"oasdiff",
+		"vacuum",
+		"squawk",
 	}
 
 	assert.Len(t, tools, len(expectedTools), "should have correct number of tools")
@@ -372,10 +410,37 @@ func TestGetToolDefinitions(t *testing.T) {
 			// GetToolDefinitions. Both resolve golang.org/x/perf via the proxy.
 			"benchstat":       "golang.org/x/perf",
 			"benchstat-go125": "golang.org/x/perf",
+			// magex installs the OpenAPI tools with `go install <module>@<version>`.
+			"oasdiff": "github.com/oasdiff/oasdiff",
+			"vacuum":  "github.com/daveshanley/vacuum",
 		}
 		for name, wantModule := range proxyTools {
 			assert.Equal(t, wantModule, tools[name].GoModulePath, "tool %s must resolve via the Go module proxy", name)
 		}
+		// The pinned oasdiff/vacuum builds already require Go 1.26, so there is no older-Go
+		// build to hold them to.
+		assert.Zero(t, tools["oasdiff"].MaxGoMinor)
+		assert.Zero(t, tools["vacuum"].MaxGoMinor)
+	})
+
+	t.Run("squawk pins release-asset digests from the Releases API", func(t *testing.T) {
+		tool := tools["squawk"]
+		assert.Equal(t, []string{"MAGE_X_SQUAWK_VERSION"}, tool.EnvVars)
+		assert.Equal(t, "sbdchd", tool.RepoOwner)
+		assert.Equal(t, "squawk", tool.RepoName)
+		assert.True(t, tool.ChecksumFromReleaseAPI, "squawk publishes no checksum manifest")
+		assert.Empty(t, tool.ChecksumManifestAsset)
+		byEnvVar := make(map[string]string, len(tool.ChecksumPins))
+		for _, pin := range tool.ChecksumPins {
+			byEnvVar[pin.EnvVar] = pin.AssetName
+		}
+		assert.Equal(t, map[string]string{
+			"MAGE_X_SQUAWK_SHA256_LINUX_AMD64":   "squawk-linux-x64",
+			"MAGE_X_SQUAWK_SHA256_LINUX_ARM64":   "squawk-linux-arm64",
+			"MAGE_X_SQUAWK_SHA256_DARWIN_AMD64":  "squawk-darwin-x64",
+			"MAGE_X_SQUAWK_SHA256_DARWIN_ARM64":  "squawk-darwin-arm64",
+			"MAGE_X_SQUAWK_SHA256_WINDOWS_AMD64": "squawk-windows-x64.exe",
+		}, byEnvVar)
 	})
 
 	t.Run("binary-download and CalVer tools resolve via GitHub Releases", func(t *testing.T) {
@@ -385,7 +450,7 @@ func TestGetToolDefinitions(t *testing.T) {
 		// resolve via GitHub Releases. The rest are release binaries.
 		releaseTools := []string{
 			"staticcheck", "osv-scanner", "mage-x", "go-pre-commit", "gitleaks",
-			"golangci-lint", "goreleaser", "act", "actionlint", "go-sarif",
+			"golangci-lint", "goreleaser", "act", "actionlint", "go-sarif", "squawk",
 		}
 		for _, name := range releaseTools {
 			assert.Empty(t, tools[name].GoModulePath, "tool %s must resolve via GitHub Releases", name)

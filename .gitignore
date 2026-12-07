@@ -74,7 +74,8 @@ node_modules/
 
 # GoFortress
 .github/.env.base.backup
-.github/env/*.backup
+# Backups written by `magex updateToolVersions` next to every file it changes
+.github/**/*.backup
 .github/env/99-local.env
 
 ########################

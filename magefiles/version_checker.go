@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -67,6 +68,11 @@ type VersionChecker interface {
 	// name -> lowercase-hex SHA-256. Used to keep committed digest pins in lockstep with
 	// the tool version (see VersionUpdateService.resolveChecksumUpdates).
 	FetchReleaseChecksums(ctx context.Context, repoOwner, repoName, tag, manifestAsset string) (map[string]string, error)
+	// FetchReleaseAssetDigests returns the SHA-256 digest GitHub computed for each asset of
+	// the release tagged tag (the Releases API "digest" field), as a map of release-asset
+	// name -> lowercase-hex SHA-256. Used for projects that publish no checksum manifest
+	// (see ToolInfo.ChecksumFromReleaseAPI). Assets without a sha256 digest are omitted.
+	FetchReleaseAssetDigests(ctx context.Context, repoOwner, repoName, tag string) (map[string]string, error)
 }
 
 // FileUpdater defines the interface for file operations.
@@ -85,9 +91,9 @@ type VersionLogger interface {
 
 // ChecksumPin ties an env var to the SHA-256 of a specific release asset so the digest
 // can be kept in lockstep with the tool's version. When the tool version changes, the
-// updater fetches the release's checksum manifest and rewrites the pinned digest (see
+// updater reads the release's digests and rewrites the pinned digest (see
 // VersionUpdateService.resolveChecksumUpdates). Requires the owning ToolInfo to set
-// RepoOwner, RepoName, and ChecksumManifestAsset.
+// RepoOwner, RepoName, and a digest source: ChecksumManifestAsset or ChecksumFromReleaseAPI.
 type ChecksumPin struct {
 	EnvVar    string // env var holding the digest, e.g. "OSV_SCANNER_SHA256_LINUX_AMD64"
 	AssetName string // release asset whose SHA-256 is pinned, e.g. "osv-scanner_linux_amd64"
@@ -105,10 +111,15 @@ type ToolInfo struct {
 	// project runs, the update is held back so `go install` keeps working. 0 = no constraint.
 	MaxGoMinor int
 	// ChecksumManifestAsset is the release asset that lists SHA-256 digests for the other
-	// assets (e.g. "osv-scanner_SHA256SUMS"). Required when ChecksumPins is non-empty.
+	// assets (e.g. "osv-scanner_SHA256SUMS"). One digest source (this or
+	// ChecksumFromReleaseAPI) is required when ChecksumPins is non-empty.
 	ChecksumManifestAsset string
+	// ChecksumFromReleaseAPI takes the pinned digests from the GitHub Releases API's per-asset
+	// "digest" field instead of a manifest asset, for projects that publish no checksum
+	// manifest (e.g. squawk). GitHub computes that digest itself for every uploaded asset.
+	ChecksumFromReleaseAPI bool
 	// ChecksumPins are env vars pinned to release-asset digests, refreshed in lockstep with
-	// the tool version. Requires RepoOwner/RepoName and ChecksumManifestAsset to be set.
+	// the tool version. Requires RepoOwner/RepoName and a digest source.
 	ChecksumPins []ChecksumPin
 }
 
@@ -118,12 +129,18 @@ type CheckResult struct {
 	EnvVars        []string
 	CurrentVersion string
 	LatestVersion  string
-	Status         string // "up-to-date", "update-available", "checksum-update", "error", ...
-	Error          error
+	// Status is "up-to-date", "update-available", "checksum-update", "digest-refresh",
+	// "major-skipped", "go-version-held", "pin-recommended", "untracked", or "error".
+	Status string
+	Error  error
 	// ChecksumUpdates maps env var -> new lowercase-hex SHA-256 digest that must be written
 	// to keep checksum pins in lockstep with the tool version. Nil/empty when no digest
 	// change is required. Populated by resolveChecksumUpdates.
 	ChecksumUpdates map[string]string
+	// References are pinned values to rewrite wherever they appear in the scanned files (env
+	// files and the .github tree): image references, and checksum digests that are repeated
+	// outside their env var. Image results carry no EnvVars; they change only through these.
+	References []ReferenceUpdate
 }
 
 // GitHubRelease represents a GitHub release response.
@@ -459,6 +476,87 @@ func (r *realVersionChecker) FetchReleaseChecksums(ctx context.Context, repoOwne
 	return checksums, nil
 }
 
+// githubAPIBaseURL is the GitHub REST API root.
+const githubAPIBaseURL = "https://api.github.com"
+
+// gitHubReleaseAssets is the part of a GitHub Releases API response that carries asset digests.
+type gitHubReleaseAssets struct {
+	TagName string `json:"tag_name"`
+	Assets  []struct {
+		Name string `json:"name"`
+		// Digest is "sha256:<hex>"; null for assets uploaded before GitHub began computing
+		// digests (mid-2025), which leaves those assets out of the result.
+		Digest string `json:"digest"`
+	} `json:"assets"`
+}
+
+// FetchReleaseAssetDigests reads the release tagged tag from the GitHub Releases API and returns
+// each asset's GitHub-computed SHA-256 (asset name -> lowercase hex). It uses the gh CLI when
+// available (authenticated, higher rate limit) and falls back to the unauthenticated REST API.
+func (r *realVersionChecker) FetchReleaseAssetDigests(ctx context.Context, repoOwner, repoName, tag string) (map[string]string, error) {
+	if repoOwner == "" || repoName == "" || tag == "" {
+		return nil, fmt.Errorf("%w: missing owner/repo/tag", ErrReleaseChecksums)
+	}
+
+	apiPath := fmt.Sprintf("repos/%s/%s/releases/tags/%s", repoOwner, repoName, url.PathEscape(tag))
+	body, err := r.githubAPIGet(ctx, apiPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrReleaseChecksums, apiPath, err)
+	}
+
+	var release gitHubReleaseAssets
+	if err := json.Unmarshal(body, &release); err != nil {
+		return nil, fmt.Errorf("%w: parse %s: %w", ErrReleaseChecksums, apiPath, err)
+	}
+	// The digests are only trustworthy for the release that was asked for.
+	if release.TagName != tag {
+		return nil, fmt.Errorf("%w: %s returned release %q, want %q", ErrReleaseChecksums, apiPath, release.TagName, tag)
+	}
+
+	digests := make(map[string]string, len(release.Assets))
+	for _, asset := range release.Assets {
+		hex, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(asset.Digest)), "sha256:")
+		if !ok || !isHex64(hex) {
+			continue
+		}
+		digests[asset.Name] = hex
+	}
+	if len(digests) == 0 {
+		return nil, fmt.Errorf("%w: release %s of %s/%s has no asset sha256 digests", ErrReleaseChecksums, tag, repoOwner, repoName)
+	}
+	return digests, nil
+}
+
+// githubAPIGet returns the body of a GitHub REST API GET for apiPath (e.g. "repos/o/r/releases/tags/v1").
+// The gh CLI is tried first when enabled; on failure the unauthenticated REST API is used.
+func (r *realVersionChecker) githubAPIGet(ctx context.Context, apiPath string) ([]byte, error) {
+	if r.useGHCLI {
+		if output, err := sh.Output("gh", "api", apiPath); err == nil {
+			return []byte(output), nil
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, githubAPIBaseURL+"/"+apiPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("%w: status %d: %s", ErrGitHubAPI, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
 // realFileUpdater implements FileUpdater using os package.
 type realFileUpdater struct{}
 
@@ -521,18 +619,36 @@ type VersionUpdateService struct {
 	dryRun             bool
 	allowMajorUpgrades bool
 	delay              time.Duration
+	// imageRegistry resolves image tags and digests; nil skips image pin checks.
+	imageRegistry ImageRegistry
+	// refreshImageDigests rewrites an image pin's digest when its tag was re-pushed.
+	refreshImageDigests bool
 }
 
-// NewVersionUpdateService creates a new version update service.
+// NewVersionUpdateService creates a new version update service. Image pins are skipped until
+// an ImageRegistry is set (SetImageRegistry); image digest refresh is on by default.
 func NewVersionUpdateService(checker VersionChecker, updater FileUpdater, logger VersionLogger, dryRun, allowMajorUpgrades bool, delay time.Duration) *VersionUpdateService {
 	return &VersionUpdateService{
-		checker:            checker,
-		updater:            updater,
-		logger:             logger,
-		dryRun:             dryRun,
-		allowMajorUpgrades: allowMajorUpgrades,
-		delay:              delay,
+		checker:             checker,
+		updater:             updater,
+		logger:              logger,
+		dryRun:              dryRun,
+		allowMajorUpgrades:  allowMajorUpgrades,
+		delay:               delay,
+		refreshImageDigests: true,
 	}
+}
+
+// SetImageRegistry sets the registry used to check image pins (nil disables image checks).
+func (s *VersionUpdateService) SetImageRegistry(registry ImageRegistry) {
+	s.imageRegistry = registry
+}
+
+// SetRefreshImageDigests controls whether an image pin whose tag was re-pushed (same tag, new
+// digest) gets the new digest written. Pinned tags are full versions, so a re-push is a rebuild
+// of the same release, typically for base-image security fixes; refreshing picks those up.
+func (s *VersionUpdateService) SetRefreshImageDigests(enabled bool) {
+	s.refreshImageDigests = enabled
 }
 
 // GetToolDefinitions returns the list of tools to check with their GitHub repos.
@@ -564,7 +680,11 @@ func GetToolDefinitions() map[string]*ToolInfo {
 	//       * staticcheck ships CalVer product tags (2026.1); its Go module semver is
 	//         only v0.7.0, so the proxy would report the wrong value.
 	//       * release binaries (mage-x, go-pre-commit, gitleaks, golangci-lint,
-	//         goreleaser, guardian tools) only exist as assets on GitHub Releases.
+	//         goreleaser, squawk, guardian tools) only exist as assets on GitHub Releases.
+	//
+	// A tool is only checked when at least one of its env vars is set in the scanned env
+	// files, so repositories that do not use a tool (or have not synced its env file yet)
+	// are left alone.
 	definitions := []struct {
 		key          string
 		envVars      []string
@@ -598,6 +718,14 @@ func GetToolDefinitions() map[string]*ToolInfo {
 		//                         (MaxGoMinor set below) so 1.25.x runners keep working.
 		{"benchstat", []string{"MAGE_X_BENCHSTAT_VERSION_LATEST"}, "", "", "golang.org/x/perf"},
 		{"benchstat-go125", []string{"MAGE_X_BENCHSTAT_VERSION"}, "", "", "golang.org/x/perf"},
+		// OpenAPI contract-check tools (10-openapi.env): magex installs both with
+		// `go install <module>@<version>`, so the proxy is the version source. Neither gets a
+		// MaxGoMinor hold: the pinned versions already require Go 1.26 (oasdiff v1.42.0: go 1.26.0,
+		// vacuum v0.43.0: go 1.26.10), so no older-Go build exists to hold back to. They run only
+		// in the contract-checks job, on the primary Go version without GOTOOLCHAIN=local, where
+		// `go install` switches to the toolchain a module requires.
+		{"oasdiff", []string{"MAGE_X_OASDIFF_VERSION"}, "oasdiff", "oasdiff", "github.com/oasdiff/oasdiff"},
+		{"vacuum", []string{"MAGE_X_VACUUM_VERSION"}, "daveshanley", "vacuum", "github.com/daveshanley/vacuum"},
 		// --- binary-download / CalVer tools: version resolved via GitHub Releases ---
 		{"mage-x", []string{"MAGE_X_VERSION"}, "mrz1836", "mage-x", ""},                                                                     // release tarball asset
 		{"go-pre-commit", []string{"GO_PRE_COMMIT_VERSION"}, "mrz1836", "go-pre-commit", ""},                                                // release tarball asset
@@ -611,6 +739,9 @@ func GetToolDefinitions() map[string]*ToolInfo {
 		// and checksum — not the Go module proxy. Resolving from the proxy could select a /v2 git
 		// tag whose release/assets are absent or lag, which resolveChecksumUpdates would then hold.
 		{"osv-scanner", []string{"MAGE_X_OSV_SCANNER_VERSION", "OSV_SCANNER_VERSION"}, "google", "osv-scanner", ""}, // release binary + checksum manifest
+		// squawk (10-migrations.env) is a Rust binary that magex downloads from the release and
+		// verifies against per-platform SHA-256 pins (see ChecksumPins below).
+		{"squawk", []string{"MAGE_X_SQUAWK_VERSION"}, "sbdchd", "squawk", ""}, // release binary + per-asset API digests
 		// Guardian CI tools (release binaries; releases track tags)
 		{"act", []string{"GUARDIAN_ACT_VERSION"}, "nektos", "act", ""},
 		{"actionlint", []string{"GUARDIAN_ACTIONLINT_VERSION"}, "rhysd", "actionlint", ""},
@@ -652,6 +783,20 @@ func GetToolDefinitions() map[string]*ToolInfo {
 		{EnvVar: "OSV_SCANNER_SHA256_LINUX_ARM64", AssetName: "osv-scanner_linux_arm64"},
 	}
 
+	// squawk is installed by magex from the pinned release binary, verified against the
+	// per-platform digests in 10-migrations.env. squawk publishes no checksum manifest, so the
+	// digests come from the GitHub Releases API, which reports GitHub's own SHA-256 of every
+	// asset. They move in lockstep with MAGE_X_SQUAWK_VERSION: a bump is held unless all five
+	// digests resolve for the new release.
+	tools["squawk"].ChecksumFromReleaseAPI = true
+	tools["squawk"].ChecksumPins = []ChecksumPin{
+		{EnvVar: "MAGE_X_SQUAWK_SHA256_LINUX_AMD64", AssetName: "squawk-linux-x64"},
+		{EnvVar: "MAGE_X_SQUAWK_SHA256_LINUX_ARM64", AssetName: "squawk-linux-arm64"},
+		{EnvVar: "MAGE_X_SQUAWK_SHA256_DARWIN_AMD64", AssetName: "squawk-darwin-x64"},
+		{EnvVar: "MAGE_X_SQUAWK_SHA256_DARWIN_ARM64", AssetName: "squawk-darwin-arm64"},
+		{EnvVar: "MAGE_X_SQUAWK_SHA256_WINDOWS_AMD64", AssetName: "squawk-windows-x64.exe"},
+	}
+
 	// Special case: Go itself uses go.dev API instead of GitHub releases
 	tools["go"] = &ToolInfo{
 		EnvVars:   []string{"GOVULNCHECK_GO_VERSION"},
@@ -665,6 +810,33 @@ func GetToolDefinitions() map[string]*ToolInfo {
 
 // Run executes the version update process across the given env files.
 func (s *VersionUpdateService) Run(ctx context.Context, envFiles []string) error {
+	return s.RunWithTreeFiles(ctx, envFiles, nil)
+}
+
+// RunWithTreeFiles executes the version update process for a repository.
+//
+// This function performs the following steps:
+// - Reads the env files (tool versions, checksum pins, image pins) and the tree files
+// - Checks every tool pinned in the env files, keeps min-Go boundaries and checksum pins in
+// lockstep, and checks every image pin present in the files
+// - Displays the results table
+// - Writes the changes (update mode) or lists the files that would change (dry run)
+//
+// Parameters:
+// - ctx: Cancels the registry and API lookups
+// - envFiles: the synced .github/env/*.env files; env-var assignments are rewritten only here
+// - treeFiles: other .github files (workflows, actions, fixtures, docs) that may repeat a pinned
+// value. They are scanned for literal image pins and receive every ReferenceUpdate, so copies
+// of an image reference or checksum digest move with the pin. Binary files are ignored.
+//
+// Returns:
+// - An error when a file cannot be read, backed up, or written; failed lookups are reported in
+// the results table instead
+//
+// Side Effects:
+// - Network calls to GitHub, the Go proxy, and the image registry; in update mode, writes the
+// changed files and a .backup copy of each
+func (s *VersionUpdateService) RunWithTreeFiles(ctx context.Context, envFiles, treeFiles []string) error {
 	// Log the execution mode immediately
 	if s.dryRun {
 		s.logger.Info("🔍 Running in DRY RUN mode - no changes will be applied")
@@ -674,33 +846,54 @@ func (s *VersionUpdateService) Run(ctx context.Context, envFiles []string) error
 	s.logger.Info("")
 
 	// Read all env files and combine content for version extraction
-	fileContents := make(map[string][]byte, len(envFiles))
+	envContents := make(map[string][]byte, len(envFiles))
+	scanned := make([]scannedFile, 0, len(envFiles)+len(treeFiles))
 	var combinedContent []byte
 	for _, filePath := range envFiles {
 		content, err := s.updater.ReadFile(filePath)
 		if err != nil {
 			return fmt.Errorf("failed to read file %s: %w", filePath, err)
 		}
-		fileContents[filePath] = content
+		envContents[filePath] = content
+		scanned = append(scanned, scannedFile{path: filePath, content: content})
 		combinedContent = append(combinedContent, content...)
 		combinedContent = append(combinedContent, '\n')
 	}
 
-	s.logger.Info(fmt.Sprintf("📂 Loaded %d env files for version checking", len(envFiles)))
+	// Read the rest of the .github tree; only text files can hold a pinned copy.
+	treeContents := make(map[string][]byte, len(treeFiles))
+	for _, filePath := range treeFiles {
+		content, err := s.updater.ReadFile(filePath)
+		if err != nil {
+			return fmt.Errorf("failed to read file %s: %w", filePath, err)
+		}
+		if len(content) == 0 || bytes.IndexByte(content, 0) >= 0 {
+			continue
+		}
+		treeContents[filePath] = content
+		scanned = append(scanned, scannedFile{path: filePath, content: content})
+	}
 
-	// Get tool definitions
+	if len(treeFiles) > 0 {
+		s.logger.Info(fmt.Sprintf("📂 Loaded %d env files and %d other .github files for version checking", len(envFiles), len(treeContents)))
+	} else {
+		s.logger.Info(fmt.Sprintf("📂 Loaded %d env files for version checking", len(envFiles)))
+	}
+
+	// Get tool definitions and extract current versions from the combined env content. Tools
+	// that none of the env files pin are skipped: there is nothing to update.
 	tools := GetToolDefinitions()
+	currentVersions := s.extractVersions(combinedContent, tools)
+	tools = s.pinnedTools(tools, currentVersions)
+	imagePins := s.findImagePins(combinedContent, scanned)
 
 	// Calculate estimated time
-	toolCount := len(tools)
-	// Estimate: (n-1) delays between n requests + avg API response time per tool (~2 seconds)
-	estimatedSeconds := int((time.Duration(toolCount-1) * s.delay).Seconds()) + (toolCount * 2)
+	checkCount := len(tools) + len(imagePins)
+	// Estimate: (n-1) delays between n requests + avg API response time per check (~2 seconds)
+	estimatedSeconds := int((time.Duration(max(checkCount-1, 0)) * s.delay).Seconds()) + (checkCount * 2)
 
-	s.logger.Info(fmt.Sprintf("🔍 Checking %d tools for updates (estimated time: ~%d seconds)...", toolCount, estimatedSeconds))
+	s.logger.Info(fmt.Sprintf("🔍 Checking %d tools and %d image pins for updates (estimated time: ~%d seconds)...", len(tools), len(imagePins), estimatedSeconds))
 	s.logger.Info("")
-
-	// Extract current versions from combined content
-	currentVersions := s.extractVersions(combinedContent, tools)
 
 	// Check latest versions
 	results := s.checkVersions(ctx, tools, currentVersions)
@@ -716,18 +909,43 @@ func (s *VersionUpdateService) Run(ctx context.Context, envFiles []string) error
 	// refreshes too.
 	results = s.resolveChecksumUpdates(ctx, tools, results, combinedContent)
 
+	// Keep container image pins on the newest tag of their track, with that tag's digest.
+	results = append(results, s.checkImagePins(ctx, imagePins)...)
+
 	// Add blank line before results table
 	s.logger.Info("")
 
 	// Display results
 	s.displayResults(results)
 
-	// Update files if needed
-	if !s.dryRun && s.hasUpdates(results) {
-		return s.updateFiles(fileContents, results)
+	if !s.hasUpdates(results) {
+		return nil
 	}
+	changes := s.planFileChanges(envContents, treeContents, results)
+	if s.dryRun {
+		s.previewFileChanges(changes)
+		return nil
+	}
+	return s.applyFileChanges(changes)
+}
 
-	return nil
+// pinnedTools returns the tools that have a current version in the env files, logging the
+// ones skipped because none of their env vars is set.
+func (s *VersionUpdateService) pinnedTools(tools map[string]*ToolInfo, currentVersions map[string]string) map[string]*ToolInfo {
+	pinned := make(map[string]*ToolInfo, len(tools))
+	var skipped []string
+	for key, tool := range tools {
+		if currentVersions[key] == "" {
+			skipped = append(skipped, key)
+			continue
+		}
+		pinned[key] = tool
+	}
+	if len(skipped) > 0 {
+		slices.Sort(skipped)
+		s.logger.Info(fmt.Sprintf("⏭  Skipping %d tool(s) not pinned in the env files: %s", len(skipped), strings.Join(skipped, ", ")))
+	}
+	return pinned
 }
 
 // extractVersions extracts current versions from the file content.
@@ -957,12 +1175,14 @@ func (s *VersionUpdateService) maintainMinGoBoundary(ctx context.Context, result
 }
 
 // resolveChecksumUpdates keeps checksum-pinned digests in lockstep with tool versions.
-// For each tool that declares ChecksumPins, it fetches the release checksum manifest for
-// the tool's target version and records the per-asset digests that differ from what the
-// env files currently hold (CheckResult.ChecksumUpdates).
+// For each tool that declares ChecksumPins, it reads the release digests for the tool's
+// target version (from the checksum manifest asset, or the Releases API asset digests when
+// ChecksumFromReleaseAPI is set) and records the per-asset digests that differ from what the
+// env files currently hold (CheckResult.ChecksumUpdates). Each replaced digest is also queued
+// as a ReferenceUpdate, so copies of it elsewhere in the .github tree move with the env var.
 //
 // Lockstep integrity is the priority: a version bump is NEVER written without its matching
-// digests. If the manifest cannot be fetched (or lacks a pinned asset) for a tool that is
+// digests. If the digests cannot be fetched (or lack a pinned asset) for a tool that is
 // being upgraded, the version bump is held by downgrading the result to "error" so the old,
 // verified version+digests are left intact. When the version is already current, it also
 // self-heals drifted digests by emitting a "checksum-update" result.
@@ -990,7 +1210,7 @@ func (s *VersionUpdateService) resolveChecksumUpdates(ctx context.Context, tools
 			continue
 		}
 
-		checksums, err := s.checker.FetchReleaseChecksums(ctx, tool.RepoOwner, tool.RepoName, targetVersion, tool.ChecksumManifestAsset)
+		checksums, err := s.fetchPinnedChecksums(ctx, tool, targetVersion)
 		if err != nil {
 			if r.Status == "update-available" {
 				// Never bump the version without matching digests: hold the whole update.
@@ -1003,7 +1223,7 @@ func (s *VersionUpdateService) resolveChecksumUpdates(ctx context.Context, tools
 			continue
 		}
 
-		updates, diffErr := s.diffChecksumPins(tool.ChecksumPins, checksums, combinedContent)
+		updates, references, diffErr := s.diffChecksumPins(tool.ChecksumPins, checksums, combinedContent)
 		if diffErr != nil {
 			if r.Status == "update-available" {
 				// Never bump the version without its matching, writable digests.
@@ -1020,6 +1240,7 @@ func (s *VersionUpdateService) resolveChecksumUpdates(ctx context.Context, tools
 			continue
 		}
 		r.ChecksumUpdates = updates
+		r.References = append(r.References, references...)
 		// Surface a digest-only refresh (version already current) so the file gets written.
 		if r.Status == "up-to-date" {
 			r.Status = "checksum-update"
@@ -1029,18 +1250,29 @@ func (s *VersionUpdateService) resolveChecksumUpdates(ctx context.Context, tools
 	return results
 }
 
-// diffChecksumPins compares the desired digest for each pin (from the release manifest)
+// fetchPinnedChecksums returns the release digests (asset name -> lowercase hex) for tool at
+// tag from the tool's configured digest source.
+func (s *VersionUpdateService) fetchPinnedChecksums(ctx context.Context, tool *ToolInfo, tag string) (map[string]string, error) {
+	if tool.ChecksumFromReleaseAPI {
+		return s.checker.FetchReleaseAssetDigests(ctx, tool.RepoOwner, tool.RepoName, tag)
+	}
+	return s.checker.FetchReleaseChecksums(ctx, tool.RepoOwner, tool.RepoName, tag, tool.ChecksumManifestAsset)
+}
+
+// diffChecksumPins compares the desired digest for each pin (from the release digests)
 // against the value currently in the env files. It returns the env-var -> new-digest map of
-// entries that need writing, or an error identifying the first pin that cannot be resolved
-// safely — either its digest is missing/invalid in the manifest, or a refresh is required
-// but the env var has no existing assignment for updateFiles to rewrite. Both are held
-// (rather than silently skipped) so a version bump never lands without its matching digests.
-func (s *VersionUpdateService) diffChecksumPins(pins []ChecksumPin, manifest map[string]string, combinedContent []byte) (map[string]string, error) {
+// entries that need writing plus a ReferenceUpdate (old digest -> new digest) for each, or an
+// error identifying the first pin that cannot be resolved safely — either its digest is
+// missing/invalid in the release, or a refresh is required but the env var has no existing
+// assignment for updateFiles to rewrite. Both are held (rather than silently skipped) so a
+// version bump never lands without its matching digests.
+func (s *VersionUpdateService) diffChecksumPins(pins []ChecksumPin, releaseDigests map[string]string, combinedContent []byte) (map[string]string, []ReferenceUpdate, error) {
 	updates := make(map[string]string)
+	var references []ReferenceUpdate
 	for _, pin := range pins {
-		digest, ok := manifest[pin.AssetName]
+		digest, ok := releaseDigests[pin.AssetName]
 		if !ok || !isHex64(digest) {
-			return nil, fmt.Errorf("%w: manifest missing/invalid digest for asset %q", ErrReleaseChecksums, pin.AssetName)
+			return nil, nil, fmt.Errorf("%w: release has no valid SHA-256 digest for asset %q", ErrReleaseChecksums, pin.AssetName)
 		}
 		current := extractEnvValue(combinedContent, pin.EnvVar)
 		if strings.EqualFold(current, digest) {
@@ -1051,11 +1283,17 @@ func (s *VersionUpdateService) diffChecksumPins(pins []ChecksumPin, manifest map
 		// yet silently dropped by the writer — bumping the version without its digest. Hold
 		// instead, and point at the fix: the env var must exist before it can be refreshed.
 		if current == "" {
-			return nil, fmt.Errorf("%w: env var %q has no value to update — add it to the env file", ErrReleaseChecksums, pin.EnvVar)
+			return nil, nil, fmt.Errorf("%w: env var %q has no value to update — add it to the env file", ErrReleaseChecksums, pin.EnvVar)
 		}
 		updates[pin.EnvVar] = digest
+		// A digest repeated outside its env var (a workflow fallback, a docs table) is the
+		// same pin and must move with it. Only well-formed digests are matched, so a
+		// placeholder value can never rewrite unrelated text.
+		if isHex64(strings.ToLower(current)) {
+			references = append(references, ReferenceUpdate{Old: current, New: digest})
+		}
 	}
-	return updates, nil
+	return updates, references, nil
 }
 
 // extractEnvValue returns the value of the first `NAME=value` line for envVar in content,
@@ -1152,6 +1390,8 @@ func (s *VersionUpdateService) displayResults(results []CheckResult) {
 	goVersionHeld := 0
 	pinRecommended := 0
 	checksumRefreshed := 0
+	digestRefreshed := 0
+	untracked := 0
 	errors := 0
 
 	// Print results
@@ -1170,6 +1410,12 @@ func (s *VersionUpdateService) displayResults(results []CheckResult) {
 		case "checksum-update":
 			statusIcon = fmt.Sprintf("🔑 Digest refresh (%d pin(s))", len(result.ChecksumUpdates))
 			checksumRefreshed++
+		case "digest-refresh":
+			statusIcon = "🔄 Digest refresh (tag re-pushed)"
+			digestRefreshed++
+		case "untracked":
+			statusIcon = fmt.Sprintf("⚠ Not tracked: %v", result.Error)
+			untracked++
 		case "major-skipped":
 			// Extract major versions for display
 			currentMajor, _ := s.extractMajorVersion(result.CurrentVersion)
@@ -1216,20 +1462,34 @@ func (s *VersionUpdateService) displayResults(results []CheckResult) {
 	if checksumRefreshed > 0 {
 		_, _ = fmt.Fprintf(os.Stdout, "🔑 %d tools need a checksum-pin refresh\n", checksumRefreshed)
 	}
+	if digestRefreshed > 0 {
+		_, _ = fmt.Fprintf(os.Stdout, "🔄 %d image pins need a digest refresh (tag re-pushed)\n", digestRefreshed)
+	}
+	if untracked > 0 {
+		_, _ = fmt.Fprintf(os.Stdout, "⚠ %d image pins cannot be tracked (see the warnings above)\n", untracked)
+	}
 	_, _ = fmt.Fprintf(os.Stdout, "✗ %d tools failed to check\n", errors)
 	_, _ = os.Stdout.WriteString("\n")
 
-	if s.dryRun && (updates > 0 || pinRecommended > 0 || checksumRefreshed > 0) {
+	if s.dryRun && (updates > 0 || pinRecommended > 0 || checksumRefreshed > 0 || digestRefreshed > 0) {
 		s.logger.Info("[DRY RUN] No changes made. Set UPDATE_VERSIONS=true to apply updates.")
 	}
 }
 
+// isApplyingStatus reports whether a result with status writes changes to the files.
+func isApplyingStatus(status string) bool {
+	switch status {
+	case "update-available", "checksum-update", "digest-refresh":
+		return true
+	}
+	return false
+}
+
 // hasUpdates checks if any updates are available, pinning is recommended, or a checksum
-// pin needs to be refreshed.
+// or image digest pin needs to be refreshed.
 func (s *VersionUpdateService) hasUpdates(results []CheckResult) bool {
 	for _, result := range results {
-		switch result.Status {
-		case "update-available", "pin-recommended", "checksum-update":
+		if isApplyingStatus(result.Status) || result.Status == "pin-recommended" {
 			return true
 		}
 		if len(result.ChecksumUpdates) > 0 {
@@ -1239,98 +1499,189 @@ func (s *VersionUpdateService) hasUpdates(results []CheckResult) bool {
 	return false
 }
 
-// updateFiles updates env files that have matching env vars with new versions.
-// Only files with actual changes are backed up and written.
+// fileChange is a pending rewrite of one scanned file.
+type fileChange struct {
+	path    string
+	content []byte
+	notes   []string // what changed, for the log
+}
+
+// updateFiles updates env files that have matching env vars with new versions, and applies
+// the results' ReferenceUpdates to them. Only files with actual changes are backed up and
+// written.
 func (s *VersionUpdateService) updateFiles(fileContents map[string][]byte, results []CheckResult) error {
-	s.logger.Info("📝 Updating env files...")
+	return s.applyFileChanges(s.planFileChanges(fileContents, nil, results))
+}
 
-	updatedCount := 0
-
-	// Process each file
-	for filePath, originalContent := range fileContents {
-		newContent := make([]byte, len(originalContent))
-		copy(newContent, originalContent)
-
-		for _, result := range results {
-			if result.Status != "update-available" {
-				continue
-			}
-
-			for _, envVar := range result.EnvVars {
-				// Match the env var and capture its current version to detect format
-				pattern := regexp.MustCompile(fmt.Sprintf(`(?m)^(%s=)([^#\s]+)(\s|$)`,
-					regexp.QuoteMeta(envVar)))
-
-				newContent = pattern.ReplaceAllFunc(newContent, func(match []byte) []byte {
-					submatches := pattern.FindSubmatch(match)
-					if len(submatches) < 4 {
-						return match
-					}
-					prefix := submatches[1]     // "ENV_VAR="
-					currentVal := submatches[2] // current version value
-					suffix := submatches[3]     // trailing whitespace or EOL
-
-					// Preserve the prefix format of the original value
-					hasVPrefix := strings.HasPrefix(string(currentVal), "v")
-					hasGoPrefix := strings.HasPrefix(string(currentVal), "go")
-					newVersion := result.LatestVersion
-
-					// Handle 'v' prefix
-					if hasVPrefix && !strings.HasPrefix(newVersion, "v") {
-						newVersion = "v" + newVersion
-					} else if !hasVPrefix && strings.HasPrefix(newVersion, "v") {
-						newVersion = strings.TrimPrefix(newVersion, "v")
-					}
-
-					// Handle 'go' prefix (for Go version)
-					if hasGoPrefix && !strings.HasPrefix(newVersion, "go") {
-						newVersion = "go" + newVersion
-					} else if !hasGoPrefix && strings.HasPrefix(newVersion, "go") {
-						newVersion = strings.TrimPrefix(newVersion, "go")
-					}
-
-					return append(append(prefix, []byte(newVersion)...), suffix...)
-				})
-			}
+// planFileChanges computes the new content of every file the results change, sorted by path.
+// Env-var assignments (tool versions and checksum pins) are rewritten only in envContents, the
+// synced env files, as before; ReferenceUpdates (image references, repeated digests) apply to
+// envContents and treeContents alike. A tree file that happens to contain "NAME=value" lines
+// (a fixture's env file, say) is therefore never version-bumped by accident.
+func (s *VersionUpdateService) planFileChanges(envContents, treeContents map[string][]byte, results []CheckResult) []fileChange {
+	paths := make([]string, 0, len(envContents)+len(treeContents))
+	for path := range envContents {
+		paths = append(paths, path)
+	}
+	for path := range treeContents {
+		if _, isEnv := envContents[path]; !isEnv {
+			paths = append(paths, path)
 		}
+	}
+	slices.Sort(paths)
 
-		// Apply checksum-pin refreshes (e.g. OSV-Scanner release-binary digests). These are
-		// plain value replacements — the digest carries no v/go prefix — and are applied for
-		// any result that resolved digest changes, independent of the version status.
-		for _, result := range results {
-			for envVar, digest := range result.ChecksumUpdates {
-				pattern := regexp.MustCompile(fmt.Sprintf(`(?m)^(%s=)([^#\s]+)(\s|$)`,
-					regexp.QuoteMeta(envVar)))
-
-				newContent = pattern.ReplaceAllFunc(newContent, func(match []byte) []byte {
-					submatches := pattern.FindSubmatch(match)
-					if len(submatches) < 4 {
-						return match
-					}
-					prefix := submatches[1] // "ENV_VAR="
-					suffix := submatches[3] // trailing whitespace or EOL
-					return append(append(append([]byte{}, prefix...), []byte(digest)...), suffix...)
-				})
-			}
+	var changes []fileChange
+	for _, path := range paths {
+		original, isEnv := envContents[path]
+		if !isEnv {
+			original = treeContents[path]
 		}
+		content := bytes.Clone(original)
+		var notes []string
+		if isEnv {
+			content, notes = rewriteEnvAssignments(content, results)
+		}
+		var referenceNotes []string
+		content, referenceNotes = rewriteReferences(content, results)
+		notes = append(notes, referenceNotes...)
 
-		// Only backup and write if content actually changed
-		if !bytes.Equal(originalContent, newContent) {
-			if err := s.updater.BackupFile(filePath); err != nil {
-				return fmt.Errorf("failed to create backup for %s: %w", filePath, err)
-			}
-			s.logger.Info("✓ Backup created: " + filePath + ".backup")
+		if !bytes.Equal(original, content) {
+			changes = append(changes, fileChange{path: path, content: content, notes: notes})
+		}
+	}
+	return changes
+}
 
-			if err := s.updater.WriteFile(filePath, newContent, 0o600); err != nil {
-				return fmt.Errorf("failed to write file %s: %w", filePath, err)
-			}
-			updatedCount++
-			s.logger.Info("✓ Updated: " + filepath.Base(filePath))
+// rewriteEnvAssignments rewrites "NAME=value" lines: tool versions for "update-available"
+// results (preserving each value's v/go prefix style) and checksum pins for any result that
+// resolved digest changes. It returns the new content and a note per changed assignment.
+func rewriteEnvAssignments(content []byte, results []CheckResult) ([]byte, []string) {
+	var notes []string
+	for _, result := range results {
+		if result.Status != "update-available" {
+			continue
+		}
+		for _, envVar := range result.EnvVars {
+			content = rewriteEnvAssignment(content, envVar, &notes, func(currentVal string) string {
+				return matchVersionPrefixStyle(currentVal, result.LatestVersion)
+			})
 		}
 	}
 
-	s.logger.Info(fmt.Sprintf("✓ %d file(s) updated successfully", updatedCount))
+	// Apply checksum-pin refreshes (e.g. OSV-Scanner release-binary digests). These are
+	// plain value replacements — the digest carries no v/go prefix — and are applied for
+	// any result that resolved digest changes, independent of the version status.
+	for _, result := range results {
+		envVars := make([]string, 0, len(result.ChecksumUpdates))
+		for envVar := range result.ChecksumUpdates {
+			envVars = append(envVars, envVar)
+		}
+		slices.Sort(envVars)
+		for _, envVar := range envVars {
+			digest := result.ChecksumUpdates[envVar]
+			content = rewriteEnvAssignment(content, envVar, &notes, func(string) string { return digest })
+		}
+	}
+	return content, notes
+}
+
+// rewriteEnvAssignment replaces the value of every "envVar=value" line with newValue(value) and
+// appends a note for each assignment whose value changed.
+func rewriteEnvAssignment(content []byte, envVar string, notes *[]string, newValue func(currentVal string) string) []byte {
+	// Match the env var and capture its current value to detect format
+	pattern := regexp.MustCompile(fmt.Sprintf(`(?m)^(%s=)([^#\s]+)(\s|$)`, regexp.QuoteMeta(envVar)))
+	return pattern.ReplaceAllFunc(content, func(match []byte) []byte {
+		submatches := pattern.FindSubmatch(match)
+		if len(submatches) < 4 {
+			return match
+		}
+		prefix := submatches[1]             // "ENV_VAR="
+		currentVal := string(submatches[2]) // current value
+		suffix := submatches[3]             // trailing whitespace or EOL
+
+		replacement := newValue(currentVal)
+		if replacement != currentVal {
+			*notes = append(*notes, fmt.Sprintf("%s: %s -> %s", envVar, shortenDigests(currentVal), shortenDigests(replacement)))
+		}
+		return append(append(append([]byte{}, prefix...), replacement...), suffix...)
+	})
+}
+
+// matchVersionPrefixStyle returns latest written in currentVal's style: with or without the
+// "v" prefix (v1.2.3 / 1.2.3) and the "go" prefix (go1.25.5 / 1.25.5).
+func matchVersionPrefixStyle(currentVal, latest string) string {
+	hasVPrefix := strings.HasPrefix(currentVal, "v")
+	hasGoPrefix := strings.HasPrefix(currentVal, "go")
+	newVersion := latest
+
+	// Handle 'v' prefix
+	if hasVPrefix && !strings.HasPrefix(newVersion, "v") {
+		newVersion = "v" + newVersion
+	} else if !hasVPrefix && strings.HasPrefix(newVersion, "v") {
+		newVersion = strings.TrimPrefix(newVersion, "v")
+	}
+
+	// Handle 'go' prefix (for Go version)
+	if hasGoPrefix && !strings.HasPrefix(newVersion, "go") {
+		newVersion = "go" + newVersion
+	} else if !hasGoPrefix && strings.HasPrefix(newVersion, "go") {
+		newVersion = strings.TrimPrefix(newVersion, "go")
+	}
+	return newVersion
+}
+
+// rewriteReferences applies the ReferenceUpdates of every result that writes changes and
+// returns the new content and a note per reference that matched.
+func rewriteReferences(content []byte, results []CheckResult) ([]byte, []string) {
+	var notes []string
+	for _, result := range results {
+		if !isApplyingStatus(result.Status) {
+			continue
+		}
+		for _, ref := range result.References {
+			var count int
+			content, count = replacePinnedReference(content, ref.Old, ref.New)
+			if count > 0 {
+				notes = append(notes, fmt.Sprintf("%s: %s -> %s (%d occurrence(s))",
+					result.Tool, shortenDigests(ref.Old), shortenDigests(ref.New), count))
+			}
+		}
+	}
+	return content, notes
+}
+
+// applyFileChanges backs up and writes each changed file, logging what changed in it.
+func (s *VersionUpdateService) applyFileChanges(changes []fileChange) error {
+	s.logger.Info("📝 Updating pinned files...")
+
+	for _, change := range changes {
+		if err := s.updater.BackupFile(change.path); err != nil {
+			return fmt.Errorf("failed to create backup for %s: %w", change.path, err)
+		}
+		s.logger.Info("✓ Backup created: " + change.path + ".backup")
+
+		if err := s.updater.WriteFile(change.path, change.content, 0o600); err != nil {
+			return fmt.Errorf("failed to write file %s: %w", change.path, err)
+		}
+		s.logger.Info("✓ Updated: " + change.path)
+		for _, note := range change.notes {
+			s.logger.Info("    " + note)
+		}
+	}
+
+	s.logger.Info(fmt.Sprintf("✓ %d file(s) updated successfully", len(changes)))
 	return nil
+}
+
+// previewFileChanges lists, in dry-run mode, every file an update run would change and how.
+func (s *VersionUpdateService) previewFileChanges(changes []fileChange) {
+	s.logger.Info(fmt.Sprintf("[DRY RUN] An update run would change %d file(s):", len(changes)))
+	for _, change := range changes {
+		s.logger.Info("  " + change.path)
+		for _, note := range change.notes {
+			s.logger.Info("    " + note)
+		}
+	}
 }
 
 // Global singleton for dependency injection
@@ -1363,8 +1714,11 @@ func getVersionUpdateService(dryRun, allowMajorUpgrades bool) *VersionUpdateServ
 		logger := NewConsoleLogger()
 		delay := 2 * time.Second
 
+		service := NewVersionUpdateService(checker, updater, logger, dryRun, allowMajorUpgrades, delay)
+		service.SetImageRegistry(NewDockerHubRegistry())
+
 		versionServiceMutex.Lock()
-		versionUpdateService = NewVersionUpdateService(checker, updater, logger, dryRun, allowMajorUpgrades, delay)
+		versionUpdateService = service
 		versionServiceMutex.Unlock()
 	})
 
@@ -1408,7 +1762,7 @@ func discoverEnvFiles(dirPath string) ([]string, error) {
 		}
 
 		// Exclude project overrides (90-*) and local development (99-*)
-		if strings.HasPrefix(name, "90-") || strings.HasPrefix(name, "99-") {
+		if isOverrideEnvFile(name) {
 			continue
 		}
 
@@ -1423,17 +1777,83 @@ func discoverEnvFiles(dirPath string) ([]string, error) {
 	return files, nil
 }
 
-// RunVersionUpdate runs the version update process.
+// VersionUpdateOptions configures a version update run (see RunVersionUpdateWithOptions).
+type VersionUpdateOptions struct {
+	// DryRun reports what would change without writing anything.
+	DryRun bool
+	// AllowMajorUpgrades applies major version upgrades (tools and image tags).
+	AllowMajorUpgrades bool
+	// RefreshImageDigests writes a new digest for an image pin whose tag was re-pushed.
+	RefreshImageDigests bool
+	// RepoRoot is the repository whose .github/env files and .github tree are updated;
+	// "" means the current directory.
+	RepoRoot string
+}
+
+// Environment variables read by VersionUpdateOptionsFromEnv.
+const (
+	envUpdateVersions      = "UPDATE_VERSIONS"       // "true" applies updates (default: dry run)
+	envAllowMajorUpgrades  = "ALLOW_MAJOR_UPGRADES"  // "true" applies major upgrades (default: skip)
+	envRefreshImageDigests = "REFRESH_IMAGE_DIGESTS" // "false" keeps digests of re-pushed tags (default: refresh)
+	envUpdateVersionsRepo  = "UPDATE_VERSIONS_REPO"  // repository root to update (default: current directory)
+)
+
+// VersionUpdateOptionsFromEnv builds the options for `magex updateToolVersions` from the
+// environment (UPDATE_VERSIONS, ALLOW_MAJOR_UPGRADES, REFRESH_IMAGE_DIGESTS,
+// UPDATE_VERSIONS_REPO). Boolean values follow strconv.ParseBool; an unset or unparsable value
+// keeps the default, so the run stays a dry run unless updates are explicitly requested.
+func VersionUpdateOptionsFromEnv(getenv func(string) string) VersionUpdateOptions {
+	return VersionUpdateOptions{
+		DryRun:              !envBool(getenv, envUpdateVersions, false),
+		AllowMajorUpgrades:  envBool(getenv, envAllowMajorUpgrades, false),
+		RefreshImageDigests: envBool(getenv, envRefreshImageDigests, true),
+		RepoRoot:            strings.TrimSpace(getenv(envUpdateVersionsRepo)),
+	}
+}
+
+// envBool parses the boolean env var name, returning def when it is unset or unparsable.
+func envBool(getenv func(string) string, name string, def bool) bool {
+	value, err := strconv.ParseBool(strings.TrimSpace(getenv(name)))
+	if err != nil {
+		return def
+	}
+	return value
+}
+
+// RunVersionUpdate runs the version update process for the current directory's repository.
 func RunVersionUpdate(dryRun, allowMajorUpgrades bool) error {
+	return RunVersionUpdateWithOptions(VersionUpdateOptions{
+		DryRun:              dryRun,
+		AllowMajorUpgrades:  allowMajorUpgrades,
+		RefreshImageDigests: true,
+	})
+}
+
+// RunVersionUpdateWithOptions runs the version update process for opts.RepoRoot: it discovers
+// the synced env files in <root>/.github/env and the rest of the <root>/.github tree, then
+// checks and (unless opts.DryRun) updates every pin found in them.
+func RunVersionUpdateWithOptions(opts VersionUpdateOptions) error {
 	ctx := context.Background()
 
+	root := opts.RepoRoot
+	if root == "" {
+		root = "."
+	}
+	githubDir := filepath.Join(root, ".github")
+
 	// Discover env files in .github/env/
-	envDirPath := filepath.Join(".github", "env")
-	envFiles, err := discoverEnvFiles(envDirPath)
+	envFiles, err := discoverEnvFiles(filepath.Join(githubDir, "env"))
 	if err != nil {
 		return fmt.Errorf("failed to discover env files: %w", err)
 	}
 
-	service := getVersionUpdateService(dryRun, allowMajorUpgrades)
-	return service.Run(ctx, envFiles)
+	// Discover the rest of the .github tree, where pinned values may be repeated.
+	treeFiles, err := discoverTreeFiles(githubDir, envFiles)
+	if err != nil {
+		return fmt.Errorf("failed to discover .github files: %w", err)
+	}
+
+	service := getVersionUpdateService(opts.DryRun, opts.AllowMajorUpgrades)
+	service.SetRefreshImageDigests(opts.RefreshImageDigests)
+	return service.RunWithTreeFiles(ctx, envFiles, treeFiles)
 }

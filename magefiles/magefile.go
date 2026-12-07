@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/magefile/mage/sh"
@@ -110,39 +111,36 @@ func TestAll() error {
 	return TestPerf()
 }
 
-// UpdateToolVersions checks and updates tool versions in .github/env/ files
-// This command checks GitHub releases for the latest versions of all tools
-// defined in the env files (00-*, 10-*, 20-*) and updates them if newer
-// versions are available. Files prefixed with 90- and 99- are excluded.
+// UpdateToolVersions checks and updates pinned tool versions and container images.
+// It checks the latest versions of all tools pinned in the .github/env/ files
+// (00-*, 10-*, 20-*; files prefixed with 90- and 99- are excluded) and updates
+// them if newer versions are available, together with the release-binary
+// SHA-256 pins that must move with them. Container images pinned as
+// <image>:<tag>@sha256:<digest> (MAGE_X_POSTGRES_IMAGE, REDIS_IMAGE, and the
+// busybox placeholder in workflows) move to the newest tag of their track, and
+// every copy of a changed pin across the .github/ tree is rewritten with it.
 //
 // By default, runs in dry-run mode (no changes).
 // Set UPDATE_VERSIONS=true environment variable to apply updates.
 //
-// Major version upgrades (e.g., v1.x.x to v2.x.x) are skipped by default.
+// Major version upgrades (e.g., v1.x.x to v2.x.x, postgres 18 to 19) are skipped by default.
 // Set ALLOW_MAJOR_UPGRADES=true to include major version upgrades.
+//
+// An image tag that was re-pushed (same tag, new digest) gets the new digest.
+// Set REFRESH_IMAGE_DIGESTS=false to keep pinned digests until the tag changes.
+//
+// Set UPDATE_VERSIONS_REPO=<path> to update another repository's .github/
+// tree instead of the current directory.
 //
 // Usage:
 //
-//	mage updateToolVersions              # Dry run (no changes)
-//	UPDATE_VERSIONS=true mage updateToolVersions  # Apply minor/patch updates only
-//	UPDATE_VERSIONS=true ALLOW_MAJOR_UPGRADES=true mage updateToolVersions  # Apply all updates
+//	magex updateToolVersions              # Dry run (no changes)
+//	UPDATE_VERSIONS=true magex updateToolVersions  # Apply minor/patch updates only
+//	UPDATE_VERSIONS=true ALLOW_MAJOR_UPGRADES=true magex updateToolVersions  # Apply all updates
+//	UPDATE_VERSIONS_REPO=../other-repo magex updateToolVersions  # Dry run against another repository
 //
 // The command includes rate limiting (2s delay between checks) to avoid
 // GitHub API rate limits and will use gh CLI if available for higher limits.
 func UpdateToolVersions() error {
-	// Check if we should actually update or just dry run
-	dryRun := true
-	updateEnv, _ := sh.Output("sh", "-c", "echo $UPDATE_VERSIONS")
-	if updateEnv == "true" {
-		dryRun = false
-	}
-
-	// Check if major upgrades are allowed (default: false)
-	allowMajorUpgrades := false
-	majorEnv, _ := sh.Output("sh", "-c", "echo $ALLOW_MAJOR_UPGRADES")
-	if majorEnv == "true" {
-		allowMajorUpgrades = true
-	}
-
-	return RunVersionUpdate(dryRun, allowMajorUpgrades)
+	return RunVersionUpdateWithOptions(VersionUpdateOptionsFromEnv(os.Getenv))
 }
