@@ -275,12 +275,17 @@ func BenchmarkJSONSerialization_ComplexStructures(b *testing.B) {
 	for _, structure := range structures {
 		b.Run(structure.name+"_Marshal", func(b *testing.B) {
 			benchmark.WithMemoryTracking(b, func() {
-				_, _ = json.Marshal(structure.data)
+				if _, err := json.Marshal(structure.data); err != nil {
+					b.Fatal(err)
+				}
 			})
 		})
 
 		b.Run(structure.name+"_Unmarshal", func(b *testing.B) {
-			data, _ := json.Marshal(structure.data)
+			data, err := json.Marshal(structure.data)
+			if err != nil {
+				b.Fatal(err)
+			}
 			benchmark.WithMemoryTracking(b, func() {
 				switch structure.name {
 				case "Branch":

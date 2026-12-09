@@ -259,7 +259,8 @@ func TestGetSecretScanningAlerts(t *testing.T) {
 		}).Return(output, nil)
 
 		// All generic secret types are requested together and return empty
-		emptyJSON, _ := json.Marshal([]SecretScanningAlert{}) //nolint:gosec // G117: marshaling struct type with Secret field for test purposes
+		emptyJSON, err := json.Marshal([]SecretScanningAlert{}) //nolint:gosec // G117: marshaling struct type with Secret field for test purposes
+		require.NoError(t, err)
 		mockRunner.On("Run", ctx, "gh", []string{
 			"api",
 			genericSecretAlertsEndpoint,
