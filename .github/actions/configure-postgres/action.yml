@@ -127,7 +127,7 @@ runs:
         # Defaults mirror .github/env/20-postgres.env and magex's own defaults (keep the
         # image pin in sync with both), so a repository that only sets
         # ENABLE_POSTGRES_SERVICE=true still gets a complete, pinned configuration.
-        DEFAULT_POSTGRES_IMAGE="postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+        DEFAULT_POSTGRES_IMAGE="postgres:18.7@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1"
         DEFAULT_POSTGRES_DB=test
         DEFAULT_POSTGRES_USER=test
         DEFAULT_POSTGRES_PASSWORD=test
