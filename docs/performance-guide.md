@@ -945,7 +945,7 @@ Before deploying or after performance issues:
 
 ## Related Documentation
 
-- [CLAUDE.md Developer Workflows](../.github/CLAUDE.md#-performance-testing-and-benchmarking) - Complete development workflow integration
+- [CLAUDE.md Developer Workflows](../.github/CLAUDE.md#testing--benchmarks) - Complete development workflow integration
 - [Directory Sync Guide](directory-sync.md) - Complete directory sync feature documentation
 - [Troubleshooting Guide](troubleshooting.md) - General troubleshooting and debugging
 - [Configuration Guide](configuration-guide.md) - Performance-related configuration options

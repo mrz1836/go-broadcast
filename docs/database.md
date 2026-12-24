@@ -2262,9 +2262,9 @@ Database backend is purely additive:
 ## 🔗 Related Documentation
 
 - [README](../README.md) — Project overview
-- [Configuration Guide](./configuration.md) — YAML format reference
-- [CLI Reference](./cli.md) — All commands
-- [Development Guide](./development.md) — Contributing
+- [Configuration Guide](./configuration-guide.md) — YAML format reference
+- [CLI Reference](../README.md#essential-commands) — All commands
+- [Development Guide](../.github/CONTRIBUTING.md) — Contributing
 
 <br>
 

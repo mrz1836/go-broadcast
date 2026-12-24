@@ -367,7 +367,7 @@ If you encounter issues with these examples:
 
 ## Developer Workflow Integration
 
-For comprehensive go-broadcast development workflows and testing procedures, see [CLAUDE.md](../.github/CLAUDE.md#-essential-development-commands) which includes:
+For comprehensive go-broadcast development workflows and testing procedures, see [CLAUDE.md](../.github/CLAUDE.md#quick-reference) which includes:
 - **Configuration validation workflows** for testing your sync configurations
 - **Debugging procedures** for troubleshooting sync issues
 - **Testing commands** for validating changes before deployment
@@ -378,6 +378,6 @@ For comprehensive go-broadcast development workflows and testing procedures, see
 - [Main Documentation](../README.md) - Project overview and quick start guide
 - [Directory Sync Guide](../docs/directory-sync.md) - Complete guide to directory synchronization
 - [Troubleshooting Guide](../docs/troubleshooting.md) - Detailed troubleshooting procedures (includes directory sync)
-- [Configuration Reference](../README.md#configuration) - Complete configuration options
+- [Configuration Reference](../README.md#configuration-reference) - Complete configuration options
 - [Performance Guide](../README.md#-performance) - Performance benchmarks and optimization
 - [CLAUDE.md Developer Workflows](../.github/CLAUDE.md) - Comprehensive development workflows

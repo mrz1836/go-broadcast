@@ -883,10 +883,11 @@ watch -n 30 "go-broadcast status --config sync.yaml"
 
 # Monitor logs in another terminal
 go-broadcast sync --log-level info --config sync.yaml 2>&1 | tee sync.log
+```
 
 ## Developer Workflow Integration
 
-For comprehensive go-broadcast development workflows, see [CLAUDE.md](../.github/CLAUDE.md#️-troubleshooting-quick-reference) which includes:
+For comprehensive go-broadcast development workflows, see [CLAUDE.md](../.github/CLAUDE.md#troubleshooting) which includes:
 - **Troubleshooting development issues** with build failures, test failures, and linting errors
 - **go-broadcast debugging procedures** with verbose logging and component-specific debugging
 - **Environment troubleshooting steps** for GitHub authentication and Go environment issues
